@@ -35,6 +35,10 @@ permissions:
   issues: write
   pull-requests: write
 
+concurrency:
+  group: dependabot-assign-${{ github.event.pull_request.number || inputs.pull_number }}
+  cancel-in-progress: false
+
 jobs:
   assign:
     name: Assign reviewers and assignees
@@ -116,9 +120,10 @@ jobs:
             if has_login "$current" requested_reviewers "$OWNER_LOGIN"; then
               return 0
             fi
-            reviews="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews")"
+            head_sha="$(jq -r '.head.sha' <<<"$current")"
+            reviews="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUMBER}/reviews?per_page=100")"
             jq -e --arg login "$OWNER_LOGIN" --arg sha "$head_sha" '
-              any(.[];
+              any(.[][];
                 ((.user.login // "") | ascii_downcase) == ($login | ascii_downcase)
                 and .commit_id == $sha
                 and .state != "DISMISSED"
@@ -166,9 +171,10 @@ jobs:
             ' <<<"$current" >/dev/null; then
               return 0
             fi
-            reviews="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews")"
+            head_sha="$(jq -r '.head.sha' <<<"$current")"
+            reviews="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUMBER}/reviews?per_page=100")"
             jq -e --arg sha "$head_sha" '
-              any(.[];
+              any(.[][];
                 (((.user.login // "") | ascii_downcase) == "copilot"
                   or ((.user.login // "") | ascii_downcase) == "copilot-pull-request-reviewer[bot]")
                 and .commit_id == $sha
@@ -245,8 +251,15 @@ jobs:
             echo "Assigned Copilot."
           }
 
-          request_owner_review
-          assign_owner
+          owner_failed=0
+          if ! request_owner_review; then
+            echo "::error::Failed to request a review from ${OWNER_LOGIN} on #${PR_NUMBER}."
+            owner_failed=1
+          fi
+          if ! assign_owner; then
+            echo "::error::Failed to assign ${OWNER_LOGIN} on #${PR_NUMBER}."
+            owner_failed=1
+          fi
 
           copilot_failed=0
           copilot_review_accepted=0
@@ -280,6 +293,9 @@ jobs:
             copilot_failed=1
           fi
 
+          if [ "$owner_failed" -ne 0 ]; then
+            exit 1
+          fi
           if [ "$copilot_failed" -ne 0 ]; then
             echo "::error::Copilot reviewer/assignee setup needs a user PAT. Add COPILOT_GITHUB_TOKEN from an account with Copilot access as both a Dependabot secret and an Actions secret, then re-run this workflow."
             exit 1
